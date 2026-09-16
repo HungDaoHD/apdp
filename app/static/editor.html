@@ -519,6 +519,7 @@ input[type=number]::-webkit-inner-spin-button,input[type=number]::-webkit-outer-
           <button class="qfb"    data-f="ranking" onclick="setQF('ranking')">Ranking</button>
           <button class="qfb"    data-f="num"     onclick="setQF('num')">Num</button>
           <button class="qfb"    data-f="text"    onclick="setQF('text')">Text</button>
+          <button class="qfb"    data-f="system"    onclick="setQF('system')">System</button>
         </div>
       </div>
       <div class="ql" id="qList">
@@ -772,6 +773,7 @@ const TYPE_STATS = {
   'NUM'        : ['base','mean','std','min','max'],
   'ranking'    : ['base','percent'],
   'FT'         : ['base','percent'],
+  'system'         : ['base','percent'],
 };
 // Available stats (shown in picker) by type
 const TYPE_STATS_AVAILABLE = {
@@ -783,6 +785,7 @@ const TYPE_STATS_AVAILABLE = {
   'NUM'        : ['base','mean','std','se','min','max'],
   'ranking'    : ['base','percent'],
   'FT'         : ['base','percent'],
+  'system'         : ['base','percent'],
 };
 function availableStats(t) { return TYPE_STATS_AVAILABLE[t] || STATS_ALL; }
 
@@ -855,13 +858,21 @@ function setLang(l) {
 function normalizeMeta(raw) {
   let qs = [];
   // surveyflow metadata.json: { survey_id, questions: { "id": {...} } }
+
   if (raw && !Array.isArray(raw) && raw.questions) {
     const qmap = raw.questions;
+
+    const keysToDrop = ["date_time", "task_duration"];
+    const qsystem = Object.fromEntries(
+      Object.entries(raw.system_columns).filter(([key]) => !keysToDrop.includes(key))
+    );
+
     qs = !Array.isArray(qmap) ? Object.values(qmap) : qmap;
+    qs = (!Array.isArray(qsystem) ? Object.values(qsystem) : qsystem).concat(qs);
   }
   else if (Array.isArray(raw)) { qs = raw; }
   else if (raw && typeof raw === 'object') { qs = Object.values(raw); }
-
+  
   return qs
     .filter(q => {
       const t = qType(q);
@@ -989,6 +1000,7 @@ function typeIcon(t) {
   if (t==='FT') return '📝';
   if (t==='ranking') return '🏆';
   if (t==='NUM') return '🔢';
+  if (t === 'system') return '⚙️';
   return '❓';
 }
 function defaultStats(t) { return TYPE_STATS[t] || ['base','percent']; }
@@ -1018,6 +1030,7 @@ function filteredQ() {
     if (qf==='ranking' && t!=='ranking') return false;
     if (qf==='num'     && !_isNum) return false;
     if (qf==='text'    && !_isText) return false;
+    if (qf==='system'  && t!=='system') return false;
     if (s) {
       const l = (q.label||'').toLowerCase();
       const n = qTitle(q).toLowerCase();
@@ -4398,7 +4411,7 @@ function computeBlock(stubItem, bannerCols, cellContent, showSig, sigLevels, pct
       return { type:'flat', qCode: mq.label, qLabel: stubItem.label||qLabel, answerType: t,
         rows: buildNumericRows(stats, colData) };
     }
-    if (t === 'FT') {
+    if (t === 'FT' || t === 'system') {
       const ftRows = [];
       const bases = bannerCols.map(bc => bc.rows.length);
       if (stats.includes('base')) {
