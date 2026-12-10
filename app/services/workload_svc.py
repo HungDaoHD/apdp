@@ -807,20 +807,27 @@ def _leave_span_days(start: str, end: str, half: str | None) -> float:
     return (date.fromisoformat(end) - date.fromisoformat(start)).days + 1
 
 
-async def _leave_overlaps(email: str, start: str, end: str) -> bool:
+def _not_id(exclude_id: str | None) -> dict:
+    """Query fragment that skips the booking being edited, so an update is
+    never checked against its own old version."""
+    return {"_id": {"$ne": exclude_id}} if exclude_id else {}
+
+
+async def _leave_overlaps(email: str, start: str, end: str, exclude_id: str | None = None) -> bool:
     """One booking per calendar day per person. Stacking a half-day WFH
     morning against a half-day day-off afternoon is a real scenario a
     4-person team can just talk through, not one worth the extra bookkeeping."""
     return await _leaves().find_one(
-        {"email": email, "start_date": {"$lte": end}, "end_date": {"$gte": start}}
+        {"email": email, "start_date": {"$lte": end}, "end_date": {"$gte": start}, **_not_id(exclude_id)}
     ) is not None
 
 
-async def _wfh_month_usage(email: str, month: str) -> tuple[float, int]:
+async def _wfh_month_usage(email: str, month: str, exclude_id: str | None = None) -> tuple[float, int]:
     """(days already booked, bookings already made) for *email*'s WFH in
     *month* (YYYY-MM) — what a new booking's quota check has to fit under."""
     rows = await _leaves().find(
-        {"email": email, "kind": "wfh", "start_date": {"$gte": f"{month}-01", "$lte": f"{month}-31"}}
+        {"email": email, "kind": "wfh", "start_date": {"$gte": f"{month}-01", "$lte": f"{month}-31"},
+         **_not_id(exclude_id)}
     ).to_list(length=None)
     days = sum(_leave_span_days(r["start_date"], r["end_date"], r.get("half")) for r in rows)
     return days, len(rows)
@@ -838,7 +845,7 @@ def _check_no_weekend(start: str, end: str) -> None:
         d += timedelta(days=1)
 
 
-async def _find_adjacent_leave(email: str, start: str, end: str) -> dict | None:
+async def _find_adjacent_leave(email: str, start: str, end: str, exclude_id: str | None = None) -> dict | None:
     """The existing booking (if any) touching the day right before *start* or
     right after *end* — its `kind` decides whether this particular pairing
     needs a note (see `_adjacency_needs_note`).
@@ -855,6 +862,7 @@ async def _find_adjacent_leave(email: str, start: str, end: str) -> dict | None:
     return await _leaves().find_one({
         "email": email,
         "$or": [{"end_date": prev_day}, {"start_date": next_day}],
+        **_not_id(exclude_id),
     })
 
 
@@ -866,18 +874,21 @@ def _adjacency_needs_note(kind: str, adjacent_kind: str) -> bool:
     return not (kind == "off" and adjacent_kind == "off")
 
 
-async def create_leave(
+async def _validate_leave(
     *,
     email: str,
     kind: str,
     start_date: str,
-    end_date: str | None = None,
-    half: str | None = None,
-    arrive_time: str | None = None,
-    leave_time: str | None = None,
-    note: str = "",
-    created_by: str = "",
+    end_date: str | None,
+    half: str | None,
+    arrive_time: str | None,
+    leave_time: str | None,
+    note: str,
+    exclude_id: str | None = None,
 ) -> dict:
+    """Every booking rule, shared by create and update. *exclude_id* is the
+    booking being edited — left out of the overlap, adjacency and WFH quota
+    checks so it isn't counted against itself. Returns the normalized fields."""
     who = _check_member(email, "email")
     if not who:
         raise WorkloadError("email is required")
@@ -899,9 +910,9 @@ async def create_leave(
         raise WorkloadError("end_date must be on or after start_date")
     _check_no_weekend(start, end)
 
-    if await _leave_overlaps(who, start, end):
+    if await _leave_overlaps(who, start, end, exclude_id):
         raise WorkloadError(f"{display_name(who)} already has a booking overlapping this date range")
-    adjacent = await _find_adjacent_leave(who, start, end)
+    adjacent = await _find_adjacent_leave(who, start, end, exclude_id)
     if adjacent and _adjacency_needs_note(kind, adjacent["kind"]) and not note.strip():
         # Adjacent bookings are allowed — back-to-back is a real pattern, not
         # a mistake by default — but only with a stated reason, so it reads
@@ -928,7 +939,7 @@ async def create_leave(
             raise WorkloadError("WFH can only be booked one day at a time (no consecutive-day spans)")
         span_days = _leave_span_days(start, end, half)
         month = start[:7]
-        used_days, used_count = await _wfh_month_usage(who, month)
+        used_days, used_count = await _wfh_month_usage(who, month, exclude_id)
         if used_days + span_days > WFH_MAX_DAYS_PER_MONTH:
             raise WorkloadError(
                 f"WFH is capped at {WFH_MAX_DAYS_PER_MONTH} day(s) a month — "
@@ -946,14 +957,76 @@ async def create_leave(
         if arrive and leave and arrive >= leave:
             raise WorkloadError("arrive_time must be earlier than leave_time")
 
+    return {
+        "email": who, "kind": kind, "start_date": start, "end_date": end,
+        "half": half, "arrive_time": arrive, "leave_time": leave, "note": note.strip(),
+    }
+
+
+async def create_leave(
+    *,
+    email: str,
+    kind: str,
+    start_date: str,
+    end_date: str | None = None,
+    half: str | None = None,
+    arrive_time: str | None = None,
+    leave_time: str | None = None,
+    note: str = "",
+    created_by: str = "",
+) -> dict:
+    fields = await _validate_leave(
+        email=email, kind=kind, start_date=start_date, end_date=end_date, half=half,
+        arrive_time=arrive_time, leave_time=leave_time, note=note,
+    )
     lid = _new_id()
     ts = _now()
     await _leaves().insert_one({
-        "_id": lid, "email": who, "kind": kind, "start_date": start, "end_date": end,
-        "half": half, "arrive_time": arrive, "leave_time": leave, "note": note.strip(),
+        "_id": lid, **fields,
         "created_by": (created_by or "").strip().lower(), "created_at": ts, "updated_at": ts,
     })
     return await get_leave(lid)  # type: ignore[return-value]
+
+
+async def update_leave(
+    leave_id: str,
+    *,
+    kind: str,
+    start_date: str,
+    end_date: str | None = None,
+    half: str | None = None,
+    arrive_time: str | None = None,
+    leave_time: str | None = None,
+    note: str = "",
+    updated_by: str = "",
+) -> dict:
+    """Replace a booking's details in place (owner never changes). Same rules
+    as create_leave, checked as if this booking didn't exist yet. Keeps the
+    id and google_event_id so the calendar event can be patched, not re-made."""
+    existing = await _leaves().find_one({"_id": leave_id})
+    if existing is None:
+        raise WorkloadError("Booking not found")
+    fields = await _validate_leave(
+        email=existing["email"], kind=kind, start_date=start_date, end_date=end_date, half=half,
+        arrive_time=arrive_time, leave_time=leave_time, note=note, exclude_id=leave_id,
+    )
+    before = {k: existing.get(k) for k in _LEAVE_EDIT_FIELDS}
+    if before == {k: fields[k] for k in _LEAVE_EDIT_FIELDS}:
+        return await get_leave(leave_id)  # type: ignore[return-value]  # nothing changed
+    by = (updated_by or "").strip().lower()
+    ts = _now()
+    # Every edit keeps the booking's previous version, so the admin can see
+    # what a booking used to be (and who changed it, when) — the activity
+    # log has the same info, but this travels with the booking itself.
+    await _leaves().update_one({"_id": leave_id}, {
+        "$set": {**fields, "updated_by": by, "updated_at": ts},
+        "$push": {"history": {"at": ts, "by": by, "before": before}},
+    })
+    return await get_leave(leave_id)  # type: ignore[return-value]
+
+
+# What an edit can change — and so what each `history` entry snapshots.
+_LEAVE_EDIT_FIELDS = ("kind", "start_date", "end_date", "half", "arrive_time", "leave_time", "note")
 
 
 async def get_leave(leave_id: str) -> dict | None:

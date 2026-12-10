@@ -339,9 +339,13 @@ async def _event_body(leave: dict) -> dict:
         "summary": summary,
         "start": {"date": leave["start_date"]},
         "end":   {"date": end_exclusive},
+        # No pop-up/email reminders: without this override Google applies the
+        # calendar's default all-day reminder ("The day before at 23:50").
+        "reminders": {"useDefault": False, "overrides": []},
     }
-    if leave.get("note"):
-        body["description"] = leave["note"]
+    # Always sent (even empty) so an edit that clears the note also clears
+    # it on the PATCHed event.
+    body["description"] = leave.get("note") or ""
 
     # Everyone who should hear about a booking (and get emailed — sync_create
     # sends with sendUpdates=all): the admin(s) always, plus any HR emails
@@ -382,6 +386,34 @@ async def sync_create(leave: dict) -> None:
             await set_leave_google_event_id(leave["id"], event_id)
     except Exception:
         log.exception("Google Calendar sync (create) failed for booking %s", leave.get("id"))
+
+
+async def sync_update(leave: dict) -> None:
+    """Patch the Google Calendar event for a just-edited booking. If it never
+    had one (calendar connected after booking, or an earlier sync failed) or
+    the event is gone on Google's side, create a fresh one instead."""
+    event_id = leave.get("google_event_id")
+    if not event_id:
+        await sync_create(leave)
+        return
+    try:
+        token = await _valid_access_token(leave["email"])
+        if not token:
+            return
+        async with httpx.AsyncClient(timeout=30) as client:
+            r = await client.patch(
+                f"{_EVENTS_URL}/{event_id}", json=await _event_body(leave), params={"sendUpdates": "all"},
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        if r.status_code in (404, 410):
+            # Deleted by the user in Google Calendar — re-create it.
+            await sync_create(leave)
+            return
+        if r.status_code != 200:
+            log.warning("Google Calendar update-event failed for %s (%s): %s",
+                        leave["email"], r.status_code, r.text[:200])
+    except Exception:
+        log.exception("Google Calendar sync (update) failed for booking %s", leave.get("id"))
 
 
 async def sync_delete(leave: dict) -> None:

@@ -447,6 +447,48 @@ async def create_leave(body: LeaveCreate, background_tasks: BackgroundTasks, ema
     return created
 
 
+@router.put("/leaves/{leave_id}", dependencies=[Depends(require_csrf)])
+async def update_leave(
+    leave_id: str, body: LeaveCreate, background_tasks: BackgroundTasks,
+    email: str = Depends(require_workload),
+):
+    """Full replace of a booking's details — same body as create. Same
+    ownership and "already passed" gates as cancelling."""
+    leave = await workload_svc.get_leave(leave_id)
+    if leave is None:
+        raise HTTPException(404, "Booking not found")
+    if leave["email"] != email and not is_workload_admin(email):
+        raise HTTPException(403, "You can only edit your own bookings")
+    today = datetime.now(timezone.utc).date().isoformat()
+    if leave["end_date"] < today and not is_workload_admin(email):
+        raise HTTPException(403, "This booking has already passed — only the admin can edit it")
+    try:
+        updated = await workload_svc.update_leave(
+            leave_id, kind=body.kind, start_date=body.start_date, end_date=body.end_date,
+            half=body.half, arrive_time=body.arrive_time, leave_time=body.leave_time,
+            note=body.note, updated_by=email,
+        )
+    except WorkloadError as exc:
+        raise _bad(exc)
+    if updated.get("updated_at") == leave.get("updated_at"):
+        return updated   # saved with no actual change — nothing to log or sync
+
+    def _desc(lv: dict) -> str:
+        span = lv["start_date"] if lv["start_date"] == lv["end_date"] \
+            else f"{lv['start_date']} → {lv['end_date']}"
+        detail = lv["half"].upper() if lv.get("half") else \
+            "/".join(filter(None, [lv.get("arrive_time") and f"in {lv['arrive_time']}",
+                                    lv.get("leave_time") and f"out {lv['leave_time']}"]))
+        return f"{lv['kind'].upper()} {span}" + (f" ({detail})" if detail else "")
+
+    await _log(
+        actor=email, action="leave.update",
+        target=f"{display_name(leave['email'])} · {_desc(leave)} → {_desc(updated)}",
+    )
+    background_tasks.add_task(google_calendar_svc.sync_update, updated)
+    return updated
+
+
 @router.delete("/leaves/{leave_id}", dependencies=[Depends(require_csrf)])
 async def delete_leave(leave_id: str, background_tasks: BackgroundTasks, email: str = Depends(require_workload)):
     leave = await workload_svc.get_leave(leave_id)

@@ -84,7 +84,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;f
 .cell:nth-child(7n){border-right:none}
 .cell.out{background:#fafbfc}
 /* Today is a background tint only, no border/ring. */
-.cell.today{background:#eaf3fd}
+.cell.today{background:#c9dffa}
 /* Hovering a day previews where a click would land — the whole cell is
    clickable (opens that day's task list), so the whole cell lights up.
    !important: otherwise this loses to .cell.today/.cell.out on specificity
@@ -93,7 +93,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;f
 .cell:hover{background-color:#fff4ee !important;cursor:pointer}
 .cell-n{height:18px;flex-shrink:0;font-size:11px;font-weight:700;color:#999;display:flex;align-items:center;justify-content:space-between}
 .cell.out .cell-n{color:#ccc}
-.cell.today .cell-n{color:#1565c0}
+.cell.today .cell-n{color:#0d47a1}
 .cell-add{opacity:0;border:none;background:none;cursor:pointer;color:#f36a17;font-size:13px;font-weight:700;line-height:1;padding:0 2px}
 .cell:hover .cell-add{opacity:1}
 .cell-chips{flex:1;min-height:0;display:flex;flex-direction:column;gap:2px;overflow:hidden}
@@ -106,6 +106,8 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;f
 .cell-leaves{display:flex;flex-wrap:wrap;gap:2px;flex-shrink:0;margin-bottom:1px}
 .leave-b{display:inline-flex;font-size:10px;line-height:1;cursor:default}
 .leave-b.half{opacity:.6}
+.bk-edited{display:inline-block;margin-left:4px;padding:1px 6px;border-radius:8px;font-size:10px;
+  background:#fff4d6;color:#8a5a00;border:1px solid #f0d58c;cursor:help;white-space:nowrap}
 
 /* ── Task chip ── */
 /* A flex row so the day counter stays pinned and visible while only the
@@ -144,10 +146,10 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;f
 .wk table{width:100%;border-collapse:collapse;min-width:920px;table-layout:fixed}
 .wk th{background:#f8f9fb;font-size:11px;font-weight:700;color:#888;padding:8px 10px;text-align:center;border-bottom:1px solid #e0e4ea;border-right:1px solid #eef0f3}
 .wk th.who{text-align:left;width:130px;position:sticky;left:0;background:#f8f9fb;z-index:2}
-.wk th.today-col{background:#dceafb;color:#1565c0}
+.wk th.today-col{background:#b3d1f7;color:#0d47a1}
 .wk td{border-right:1px solid #eef0f3;border-bottom:1px solid #eef0f3;padding:5px;vertical-align:top;overflow:hidden}
 .wk td.who{position:sticky;left:0;background:white;z-index:1;font-size:12px;font-weight:600;color:#333;vertical-align:middle;border-right:1px solid #e0e4ea}
-.wk td.today-col{background:#f4f9fe}
+.wk td.today-col{background:#dcebfc}
 /* Every day cell (not the member-label column) opens that day's task list on
    click, so it gets the same hover preview as month view's cells. !important
    for the same reason: today-col's background shorthand otherwise wins. */
@@ -671,7 +673,7 @@ textarea.inp{resize:vertical;min-height:56px}
   <!-- ══ PROJECTS TAB ══ -->
   <div id="paneProj" style="display:none">
     <div class="tbar">
-      <input class="inp" id="pFilter" style="max-width:260px" placeholder="Filter by project name / client…" oninput="renderProjects()">
+      <input class="inp" id="pFilter" style="max-width:280px" placeholder="Filter by project ID / name / client…" oninput="renderProjects()">
       <div class="ssel filt" id="pStatusWrap" style="width:132px">
         <input class="inp" autocomplete="off" placeholder="Any status">
         <div class="ssel-panel"></div>
@@ -1058,7 +1060,7 @@ textarea.inp{resize:vertical;min-height:56px}
 <div class="mov" id="bookDlg" style="display:none;z-index:1050">
   <div class="mdlg" style="width:420px">
     <div class="mhd">
-      <strong>＋ Book</strong>
+      <strong id="bfTitle">＋ Book</strong>
       <button class="mbtn-close" onclick="closeBookDlg()">✕</button>
     </div>
     <div class="mbody">
@@ -1106,7 +1108,9 @@ textarea.inp{resize:vertical;min-height:56px}
     </div>
     <div class="mft">
       <div class="mft-status" id="bfStatusMsg" style="display:none"></div>
-      <button class="btn btn-lt" onclick="closeBookDlg()">Cancel</button>
+      <button class="btn btn-dng" id="bfDeleteBtn" style="display:none;margin-right:auto"
+        onclick="cancelBookingPrompt(EDIT_LEAVE && EDIT_LEAVE.id)">Cancel booking</button>
+      <button class="btn btn-lt" onclick="closeBookDlg()">Close</button>
       <button class="btn btn-suc" id="bfSaveBtn" onclick="saveBooking()">Book</button>
     </div>
   </div>
@@ -3449,6 +3453,28 @@ function leaveDetail(l){
   return bits.join(' · ');
 }
 
+/** One-line "what this booking is" — used to show a booking's past versions. */
+function leaveSummary(v){
+  const span = v.start_date === v.end_date ? fmtFull(v.start_date) : `${fmtDM(v.start_date)} – ${fmtFull(v.end_date)}`;
+  const detail = leaveDetail(v);
+  return `${KIND_META[v.kind] ? KIND_META[v.kind].label : v.kind}${detail ? ' · ' + detail : ''} · ${span}${v.note ? ' · "' + v.note + '"' : ''}`;
+}
+
+/** Admin-only "✎ edited ×N" marker for a booking that was changed after it
+ *  was made; the tooltip lists every previous version, oldest first, with who
+ *  changed it and when (from the booking's server-side `history`). */
+function leaveEditedBadge(l){
+  const hist = l.history || [];
+  if (!META.me.is_admin || !hist.length) return '';
+  const nameOf = e => (META.members.find(m => m.email === e) || {}).name || e;
+  const lines = hist.map((h, i) => {
+    const when = new Date(h.at).toLocaleString('en-GB', {day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit'});
+    return `#${i + 1} ${when} by ${nameOf(h.by)} — was: ${leaveSummary(h.before)}`;
+  });
+  lines.push(`Now: ${leaveSummary(l)}`);
+  return ` <span class="bk-edited" title="${esc(lines.join('\n'))}">✎ edited${hist.length > 1 ? ' ×' + hist.length : ''}</span>`;
+}
+
 let BOOK_MONTH = 0;   // months from the current one — same idiom as HM_MONTH
 let BOOK_KIND  = 'wfh';
 
@@ -3535,15 +3561,15 @@ function bookGrid(members, leaves, win, today){
       if (!l){
         return `<td class="bk-c${isWeekend(d) ? ' we' : ''}"><i></i></td>`;
       }
-      // Past your own booking, only the admin can still cancel it — same
+      // Past your own booking, only the admin can still edit/cancel it — same
       // "you can undo it while it's still yours to undo" rule as bookList().
-      const canCancel = (l.email === META.me.email && l.end_date >= today) || META.me.is_admin;
+      const canCancel = canEditLeave(l, today);
       const detail = leaveDetail(l);
       const label = `${KIND_META[l.kind].label}${detail ? ' · ' + detail : ''}`;
       return `<td class="bk-c${isWeekend(d) ? ' we' : ''}"><i
         class="${l.kind}${l.half ? ' half' : ''}${canCancel ? ' mine' : ''}"
-        title="${esc(m.name)} · ${label} · ${fmtFull(d)}${l.note ? ' · ' + esc(l.note) : ''}"
-        ${canCancel ? `onclick="cancelBookingPrompt('${l.id}')"` : ''}
+        title="${esc(m.name)} · ${label} · ${fmtFull(d)}${l.note ? ' · ' + esc(l.note) : ''}${META.me.is_admin && (l.history || []).length ? ` · ✎ edited ×${l.history.length}` : ''}"
+        ${canCancel ? `onclick="openBookDlg('${l.id}')"` : ''}
         >${KIND_META[l.kind].icon}</i></td>`;
     }).join('');
     return `<tr><td class="hm-name">${assigneeTag(m.email, m.name)} ${esc(m.name)}</td>${cells}</tr>`;
@@ -3565,7 +3591,7 @@ function bookGrid(members, leaves, win, today){
     <div class="hm-lg">
       <span>🏠 WFH</span><span>🌴 Day off</span><span>⏰ Partial day</span>
       <span>a faded icon is a half-day booking</span>
-      <span>click your own (upcoming) or, as admin, anyone's to cancel it</span>
+      <span>click your own (upcoming) or, as admin, anyone's to edit or cancel it</span>
     </div>
   </div>`;
 }
@@ -3587,15 +3613,17 @@ function bookList(members, leaves, win, today){
   const trs = rows.map(l => {
     // Past your own booking, only the admin can still cancel it — a member
     // shouldn't be able to quietly erase a booking that's already happened.
-    const canCancel = (l.email === META.me.email && l.end_date >= today) || META.me.is_admin;
+    const canCancel = canEditLeave(l, today);
     const span = l.start_date === l.end_date ? fmtFull(l.start_date) : `${fmtDM(l.start_date)} – ${fmtFull(l.end_date)}`;
     const detail = leaveDetail(l);
     return `<tr class="${l.end_date < today ? 'bk-past' : ''}">
       <td>${assigneeTag(l.email, nameOf(l.email))} ${esc(nameOf(l.email))}</td>
-      <td>${KIND_META[l.kind].icon} ${KIND_META[l.kind].label}${detail ? ` · ${detail}` : ''}</td>
+      <td>${KIND_META[l.kind].icon} ${KIND_META[l.kind].label}${detail ? ` · ${detail}` : ''}${leaveEditedBadge(l)}</td>
       <td>${span}</td>
       <td>${esc(l.note || '')}</td>
-      <td>${canCancel ? `<button class="btn btn-dng" style="padding:3px 9px;font-size:11px"
+      <td style="white-space:nowrap">${canCancel ? `<button class="btn btn-lt" style="padding:3px 9px;font-size:11px"
+        onclick="openBookDlg('${l.id}')">Edit</button>
+        <button class="btn btn-dng" style="padding:3px 9px;font-size:11px"
         onclick="cancelBookingPrompt('${l.id}')">Cancel</button>` : ''}</td>
     </tr>`;
   }).join('');
@@ -3608,18 +3636,51 @@ function bookList(members, leaves, win, today){
 }
 
 // ── Booking dialog ────────────────────────────────────
-function openBookDlg(){
-  document.getElementById('bfFrom').value = todayISO();
-  document.getElementById('bfTo').value   = todayISO();
-  document.getElementById('bfHalf').value = '';
-  document.getElementById('bfArrive').value = '';
-  document.getElementById('bfLeave').value = '';
-  document.getElementById('bfNote').value = '';
+let EDIT_LEAVE = null;   // the booking being edited, or null when creating a new one
+
+/** Owner (upcoming) or admin (any) — mirrors the PUT/DELETE gates in routers/workload.py. */
+function canEditLeave(l, today){
+  return (l.email === META.me.email && l.end_date >= today) || META.me.is_admin;
+}
+
+/** Whose rules the dialog checks against — the booking's owner when an admin
+ *  edits someone else's, otherwise the current user. */
+function bookOwner(){ return EDIT_LEAVE ? EDIT_LEAVE.email : META.me.email; }
+
+/** Every booking except the one being edited — so client-side quota and
+ *  adjacency hints don't count an edit against its own old version. */
+function otherLeaves(){ return EDIT_LEAVE ? ALL_LEAVES.filter(l => l.id !== EDIT_LEAVE.id) : ALL_LEAVES; }
+
+/** No *leaveId* → a new booking; with one → edit that booking in place. */
+function openBookDlg(leaveId){
+  EDIT_LEAVE = leaveId ? (ALL_LEAVES.find(l => l.id === leaveId) || null) : null;
+  const l = EDIT_LEAVE;
+  document.getElementById('bfFrom').value   = l ? l.start_date : todayISO();
+  document.getElementById('bfTo').value     = l ? l.end_date   : todayISO();
+  document.getElementById('bfHalf').value   = (l && l.half) || '';
+  document.getElementById('bfNote').value   = (l && l.note) || '';
+  document.getElementById('bfTitle').textContent = l
+    ? `✎ Edit booking${l.email !== META.me.email ? ' — ' + ((META.members.find(m => m.email === l.email) || {}).name || l.email) : ''}`
+    : '＋ Book';
+  document.getElementById('bfSaveBtn').textContent = l ? 'Save' : 'Book';
+  document.getElementById('bfDeleteBtn').style.display = l ? '' : 'none';
   setMsg('bfStatusMsg', '');
-  setBookKind('wfh');   // also syncs TO, half-day/arrive-leave, and the quota hint
+  setBookKind(l ? l.kind : 'wfh');   // also syncs TO, half-day/arrive-leave, and the quota hint
+  // setBookKind clears arrive/leave and may reset TO — restore the edited
+  // booking's own values after it runs.
+  document.getElementById('bfArrive').value = (l && l.arrive_time) || '';
+  document.getElementById('bfLeave').value  = (l && l.leave_time) || '';
+  if (l){
+    document.getElementById('bfTo').value   = l.end_date;
+    document.getElementById('bfHalf').value = l.half || '';
+    onBookDateChange();
+  }
   document.getElementById('bookDlg').style.display = 'flex';
 }
-function closeBookDlg(){ document.getElementById('bookDlg').style.display = 'none'; }
+function closeBookDlg(){
+  document.getElementById('bookDlg').style.display = 'none';
+  EDIT_LEAVE = null;
+}
 
 function setBookKind(k){
   BOOK_KIND = k;
@@ -3664,8 +3725,8 @@ function onBookDateChange(){
 
 /** email -> (days booked, bookings made) for *kind* in *month* (YYYY-MM),
  *  from the already-fetched ALL_LEAVES — mirrors workload_svc._wfh_month_usage. */
-function leaveMonthUsage(email, kind, month){
-  const rows = ALL_LEAVES.filter(l => l.email === email && l.kind === kind && l.start_date.slice(0, 7) === month);
+function leaveMonthUsage(email, kind, month, pool = ALL_LEAVES){
+  const rows = pool.filter(l => l.email === email && l.kind === kind && l.start_date.slice(0, 7) === month);
   const days = rows.reduce((s, l) => s + (l.half ? 0.5 : daysBetween(l.start_date, l.end_date) + 1), 0);
   return {days, count: rows.length};
 }
@@ -3707,9 +3768,9 @@ function round2(n){ return Math.round(n * 100) / 100; }
  *  the same shortcut of only checking the two boundary dates (see that
  *  function's docstring for why that's enough once overlaps are already
  *  ruled out). Its `kind` decides whether the pairing needs a note. */
-function findAdjacentLeave(email, start, end){
+function findAdjacentLeave(email, start, end, pool = ALL_LEAVES){
   const prev = addDays(start, -1), next = addDays(end, 1);
-  return ALL_LEAVES.find(l => l.email === email && (l.end_date === prev || l.start_date === next));
+  return pool.find(l => l.email === email && (l.end_date === prev || l.start_date === next));
 }
 
 /** Mirrors workload_svc._adjacency_needs_note: every adjacent pairing needs
@@ -3738,7 +3799,7 @@ function updateBookQuota(){
   // Adjacency is allowed, but (except OFF next to OFF) the server requires a
   // note explaining why until one is given — checked once here, before any
   // kind-specific branch, since it can apply to all three.
-  const adj = findAdjacentLeave(META.me.email, from, to);
+  const adj = findAdjacentLeave(bookOwner(), from, to, otherLeaves());
   if (adj && adjacencyNeedsNote(BOOK_KIND, adj.kind) && !note){
     el.textContent = `This date is right next to one of your existing bookings — add a note explaining why.`;
     el.className = 'hint err';
@@ -3769,7 +3830,7 @@ function updateBookQuota(){
     return;
   }
   const span = half ? 0.5 : wholeDays;
-  const {days, count} = leaveMonthUsage(META.me.email, 'wfh', from.slice(0, 7));
+  const {days, count} = leaveMonthUsage(bookOwner(), 'wfh', from.slice(0, 7), otherLeaves());
   const over = (days + span > WFH_MAX_DAYS_PER_MONTH) || (count + 1 > WFH_MAX_BOOKINGS_PER_MONTH);
   el.textContent = `This booking: ${span}d · booked so far this month: ${days}/${WFH_MAX_DAYS_PER_MONTH} day(s), ${count}/${WFH_MAX_BOOKINGS_PER_MONTH} booking(s)`;
   el.className = 'hint' + (over ? ' err' : '');
@@ -3789,19 +3850,20 @@ async function saveBooking(){
   if (BOOK_KIND === 'partial' && arrive_time && leave_time && arrive_time >= leave_time){
     return setMsg('bfStatusMsg', 'Arrive time must be earlier than leave time', 'err');
   }
-  const adj = findAdjacentLeave(META.me.email, from, to);
+  const adj = findAdjacentLeave(bookOwner(), from, to, otherLeaves());
   if (adj && adjacencyNeedsNote(BOOK_KIND, adj.kind) && !note){
     return setMsg('bfStatusMsg', 'This booking is right next to one of your existing bookings — add a note explaining why', 'err');
   }
 
+  const editing = EDIT_LEAVE;
   const btn = document.getElementById('bfSaveBtn');
-  btn.disabled = true; btn.textContent = 'Booking…';
+  btn.disabled = true; btn.textContent = editing ? 'Saving…' : 'Booking…';
   try {
-    await api('/api/workload/leaves', {method: 'POST', body: {
-      kind: BOOK_KIND, start_date: from, end_date: to, half, arrive_time, leave_time, note,
-    }});
+    const body = {kind: BOOK_KIND, start_date: from, end_date: to, half, arrive_time, leave_time, note};
+    if (editing) await api(`/api/workload/leaves/${editing.id}`, {method: 'PUT', body});
+    else         await api('/api/workload/leaves', {method: 'POST', body});
     closeBookDlg();
-    toast('Booked', 'ok');
+    toast(editing ? 'Booking updated' : 'Booked', 'ok');
     await loadAllLeaves(true);
     if (TAB === 'book') renderBooking();
     if (TAB === 'dash') renderDashboard();
@@ -3809,14 +3871,15 @@ async function saveBooking(){
   } catch(e){
     setMsg('bfStatusMsg', e.message, 'err');
   } finally {
-    btn.disabled = false; btn.textContent = 'Book';
+    btn.disabled = false; btn.textContent = EDIT_LEAVE ? 'Save' : 'Book';
   }
 }
 
 async function cancelBookingPrompt(leaveId){
-  if (!confirm('Cancel this booking?')) return;
+  if (!leaveId || !confirm('Cancel this booking?')) return;
   try {
     await api(`/api/workload/leaves/${leaveId}`, {method: 'DELETE'});
+    if (EDIT_LEAVE && EDIT_LEAVE.id === leaveId) closeBookDlg();
     toast('Cancelled', 'ok');
     await loadAllLeaves(true);
     if (TAB === 'book') renderBooking();
@@ -3839,6 +3902,7 @@ const ACTION_LABEL = {
   'task.delete':        'Deleted task',
   'task.bulk_assignee': 'Bulk assign',
   'leave.create':       'Booked WFH/off',
+  'leave.update':       'Edited booking',
   'leave.delete':       'Cancelled booking',
 };
 function actionClass(a){
@@ -3982,7 +4046,7 @@ function renderProjects(){
     if (who.length && !who.some(w => isOnProject(p, w))) return false;
     if (inRange && !inRange.has(p.id)) return false;
     if (!q) return true;
-    return `${p.name} ${p.client} ${p.project_type}`.toLowerCase().includes(q);
+    return `${p.project_code || ''} ${p.name} ${p.client} ${p.project_type}`.toLowerCase().includes(q);
   });
 
   if (!list.length){
