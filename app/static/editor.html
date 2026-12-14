@@ -985,7 +985,8 @@ function i18nStr(v) {
 }
 // ── FT (free-text) verbatim coding ───────────────────
 // MUST stay identical to surveyflow/steps/table/ft_codes.py so preview == export.
-// Key = NFC + collapse whitespace + strip edge punctuation/symbols + lowercase → "Ngon" / "ngon " / "NGON" = 1 verbatim.
+// Key = NFC + collapse whitespace + strip edge punctuation/symbols + lowercase + drop ALL whitespace → "Ngon" / "NGON" / "Red bull" = "Redbull".
+// Saved codes sharing a key (saved under the old rule) → first kept, later ones become its `aliases` (groups remapped).
 // Saved stub.ft_codes [{code,text}] keep their codes; new verbatims get max+1…
 // ordered by frequency desc, then key. Display text = most frequent variant.
 function isFTq(mq) { return !!mq && qType(mq) === 'FT'; }
@@ -996,12 +997,13 @@ function ftNormText(v) {
   // strip edge punctuation/symbols (Unicode P*, S*): "Oreo |" = "Oreo"; all-punctuation → keep as is
   return s.replace(/^[\s\p{P}\p{S}]+|[\s\p{P}\p{S}]+$/gu, '') || s;
 }
-function ftNormKey(v) { return ftNormText(v).toLowerCase(); }
+function _ftKey(t) { return t.toLowerCase().replace(/\s+/g, ''); }
+function ftNormKey(v) { return _ftKey(ftNormText(v)); }
 function ftMergeCodes(saved, values) {
   const counts = new Map(), variants = new Map();
   for (const v of values) {
     const t = ftNormText(v); if (!t) continue;
-    const k = t.toLowerCase();
+    const k = _ftKey(t);
     counts.set(k, (counts.get(k) || 0) + 1);
     if (!variants.has(k)) variants.set(k, new Map());
     const vm = variants.get(k); vm.set(t, (vm.get(t) || 0) + 1);
@@ -1009,9 +1011,11 @@ function ftMergeCodes(saved, values) {
   const out = [], usedKeys = new Set(), usedCodes = new Set();
   for (const e of (saved || [])) {
     const code = parseInt(e?.code, 10); if (isNaN(code)) continue;
-    const text = ftNormText(e.text), key = text.toLowerCase();
-    if (!key || usedKeys.has(key) || usedCodes.has(code)) continue;
-    usedKeys.add(key); usedCodes.add(code);
+    const text = ftNormText(e.text), key = _ftKey(text);
+    if (!key || usedCodes.has(code)) continue;
+    usedCodes.add(code);
+    if (usedKeys.has(key)) { const o = out.find(x => x.key === key); (o.aliases || (o.aliases = [])).push(code); continue; }
+    usedKeys.add(key);
     out.push({ code, text, key, count: counts.get(key) || 0, is_new: false });
   }
   let maxCode = usedCodes.size ? Math.max(...usedCodes) : 0;
@@ -1036,8 +1040,23 @@ function stubQChoices(item, mq) {
   return ftMergeForItem(item, mq).map(e => ({ code: e.code, label: e.text, count: e.count, isNew: e.is_new }));
 }
 /** Row order for an FT block — mirror of ft_codes.ft_render_plan. */
+/** { alias code: kept code } (strings) — mirror of ft_alias_map. */
+function ftAliasMap(merged) {
+  const m = {};
+  for (const e of (merged || [])) for (const a of (e.aliases || [])) m[String(a)] = String(e.code);
+  return m;
+}
+/** Remap a saved choices[] through the alias map (codes as strings, deduped in group). */
+function ftRemapChoices(choicesCfg, merged) {
+  const am = ftAliasMap(merged);
+  return (choicesCfg || []).map(e => {
+    if (Array.isArray(e.codes)) return { ...e, codes: [...new Set(e.codes.map(c => am[String(c)] || String(c)))] };
+    if ('code' in e) return { ...e, code: am[String(e.code)] || String(e.code) };
+    return e;
+  });
+}
 function ftRenderPlan(choicesCfg, merged) {
-  const cfg = choicesCfg || [];
+  const cfg = ftRemapChoices(choicesCfg, merged);
   const avail = merged.filter(e => e.count > 0).map(e => String(e.code));
   const availSet = new Set(avail);
   const hidden = new Set(cfg.filter(e => 'code' in e && e.hidden).map(e => String(e.code)));
@@ -1057,6 +1076,147 @@ function ftRenderPlan(choicesCfg, merged) {
   for (const c of avail)
     if (!emitted.has(c) && !grouped.has(c) && !hidden.has(c)) { plan.push({ kind: 'code', code: c }); emitted.add(c); }
   return plan;
+}
+// ── "Khác (ghi rõ)" verbatims as sub-rows under an SA/MA Other code ──
+// Mirror of surveyflow table_generator "other_ft" pre-pass + _insert_other_rows.
+// stub.other_ft = { "<code>": { ft_codes:[{code,text}], choices:[{label,codes,type}] } } — opt-in per code.
+// Only respondents who picked that code count; % on the question base; no sig; code-less rows.
+function otherCols(mq) {
+  const out = {};
+  if (!mq || !['SA', 'MA'].includes(qType(mq))) return out;
+  for (const oc of (mq.rawdata_other_columns || [])) {
+    const m = String(oc).match(/_o(\d+)$/);
+    if (m) out[m[1]] = oc;
+  }
+  return out;
+}
+function _othSelected(mq, code) {
+  const n = Number(code);
+  if (qType(mq) === 'MA') {
+    const bc = (mq.rawdata_columns || []).find(rc => { const m = String(rc).match(/_(\d+)$/); return m && Number(m[1]) === n; });
+    return r => !!bc && Number(r[bc]) > 0;
+  }
+  const col = qRawCol(mq);
+  return r => cellVals(r[col]).includes(n);
+}
+/** other_ft key → sorted Other codes (strings): "13" → ["13"], "2,10,3" → ["2","3","10"]; bad key → []. Mirror of other_key_codes. */
+function othKeyCodes(key) {
+  const out = new Set();
+  for (const part of String(key).split(',')) {
+    const t = part.trim();
+    if (!/^\d+$/.test(t)) return [];
+    out.add(parseInt(t, 10));
+  }
+  return [...out].sort((x, y) => x - y).map(String);
+}
+/** Per respondent: texts of the key's Other columns (only where that code is picked), in code order. */
+function _othRowTexts(mq, codes) {
+  const cols = otherCols(mq);
+  const parts = codes.map(c => ({ oc: cols[c], sel: _othSelected(mq, c) }));
+  return r => parts.map(p => p.sel(r) ? r[p.oc] : null);
+}
+/** Mirror of other_pool_values: one entry per respondent per distinct verbatim (by key). */
+function othPoolValues(rows, rowTexts) {
+  const out = [];
+  for (const r of rows) {
+    const seen = new Set();
+    for (const v of rowTexts(r)) {
+      const t = ftNormText(v), k = _ftKey(t);
+      if (t && !seen.has(k)) { seen.add(k); out.push(t); }
+    }
+  }
+  return out;
+}
+function othMerge(mq, key, saved) {
+  const codes = othKeyCodes(key), cols = otherCols(mq);
+  if (!codes.length || codes.some(c => !cols[c])) return [];
+  return ftMergeCodes(saved, othPoolValues(filteredRows(), _othRowTexts(mq, codes)));
+}
+/** Effective Other-verbatim config of a stub item: { key: { merged, choices } } (modal state or saved). */
+function othCfgForItem(item, mq) {
+  const cols = otherCols(mq), out = {};
+  const ok = k => { const cs = othKeyCodes(k); return cs.length && cs.every(c => cols[c]); };
+  if (item._oth) {
+    for (const [k, st] of Object.entries(item._oth))
+      if (st.on && ok(k)) out[k] = { merged: st.merged, choices: st.groups.map(g => ({ label: g.label, codes: g.codes, type: g.type || 'netted' })) };
+  } else if (item.other_ft && typeof item.other_ft === 'object') {
+    for (const [k, e] of Object.entries(item.other_ft))
+      if (ok(k)) out[othKeyCodes(k).join(',')] = { merged: othMerge(mq, k, (e || {}).ft_codes), choices: (e || {}).choices || [] };
+  }
+  return out;
+}
+/** Insert verbatim sub-rows: 1-code key under that code's row, multi-code key under the group row with exactly those codes. */
+function insertOtherRows(rows, item, mq, bannerCols, colData, cellContent, pctDec) {
+  const oth = othCfgForItem(item, mq);
+  if (!Object.keys(oth).length) return rows;
+  const cache = {};
+  const build = key => {
+    if (cache[key]) return cache[key];
+    const { merged, choices } = oth[key];
+    const rowTexts = _othRowTexts(mq, othKeyCodes(key));
+    const kmap = new Map(merged.map(e => [e.key, String(e.code)]));
+    const label = new Map(merged.map(e => [String(e.code), e.text]));
+    // per banner column: list of per-respondent verbatim-code sets
+    const per = bannerCols.map(bc => bc.rows.map(r => {
+      const set = new Set();
+      for (const v of rowTexts(r)) { const c = kmap.get(ftNormKey(v)); if (c !== undefined) set.add(c); }
+      return set;
+    }).filter(set => set.size));
+    const mk = (codes, lbl) => ({ label: lbl, type: 'netted', cells: bannerCols.map((bc, ci) => {
+      const base = colData[ci]?.base ?? 0;
+      const cs = codes.map(String);
+      const cnt = per[ci].filter(set => cs.some(c => set.has(c))).length;
+      const pct = base > 0 ? cnt / base * 100 : 0;
+      return { display: cellContent === 'count' ? String(cnt) : fmtPct(pct, pctDec), raw: cellContent === 'count' ? cnt : pct, count: cnt, base };
+    }) });
+    const out = [];
+    for (const p of ftRenderPlan(choices, merged)) {
+      if (p.kind === 'code') { out.push(mk([p.code], '- ' + label.get(p.code))); continue; }
+      out.push(mk(p.codes, '- ' + p.label));
+      if (p.type === 'netted') p.codes.forEach(c => out.push(mk([c], '-- ' + label.get(c))));
+    }
+    return (cache[key] = out);
+  };
+  const res = [];
+  for (const r of rows) {
+    res.push(r);
+    if ((r.type === 'choice' || r.type === 'netted') && r._code != null && oth[String(r._code)]) res.push(...build(String(r._code)));
+    else if (r.type === 'group' && Array.isArray(r._codes) && r._codes.length > 1) {
+      const k = othKeyCodes(r._codes.join(',')).join(',');
+      if (oth[k]) res.push(...build(k));
+    }
+  }
+  return res;
+}
+/** Modal: keys shown in the Other section — each Other code + each group whose ≥2 codes are all Other codes. */
+function othModalKeys(item, mq) {
+  const cols = otherCols(mq);
+  const keys = Object.keys(cols).map(c => ({ key: c, codes: [c], group: null }));
+  const seen = new Set(keys.map(x => x.key));
+  for (const g of (item._items || [])) {
+    if (g.kind !== 'group') continue;
+    const cs = othKeyCodes((g.codes || []).join(','));
+    const k = cs.join(',');
+    if (cs.length > 1 && cs.every(c => cols[c]) && !seen.has(k)) { seen.add(k); keys.push({ key: k, codes: cs, group: g.label || '' }); }
+  }
+  return keys;
+}
+function othEnsureState(item, mq) {
+  if (!item._oth) return;
+  const saved = (item.other_ft && typeof item.other_ft === 'object') ? item.other_ft : {};
+  const savedByKey = {};
+  for (const [k, e] of Object.entries(saved)) savedByKey[othKeyCodes(k).join(',')] = e;
+  for (const { key } of othModalKeys(item, mq)) {
+    if (item._oth[key]) continue;
+    const e = savedByKey[key];
+    const merged = othMerge(mq, key, e && e.ft_codes);
+    item._oth[key] = {
+      on: !!e,
+      merged,
+      groups: ftRemapChoices(((e && e.choices) || []).filter(x => Array.isArray(x.codes)), merged)
+        .map(x => ({ label: x.label || '', codes: x.codes.map(Number), type: x.type || 'netted' })),
+    };
+  }
 }
 /** Modal edit state (_items + _codeSettings) → saved choices[] format. */
 function _stubChoicesFromItems(it) {
@@ -1798,7 +1958,119 @@ function renderStubModalBody(item, mq) {
       <button class="btn btn-sec btn-xs" onclick="msAddGroup()">+ Group</button>
     </div>
     <div id="ms_unified">${renderUnifiedItems(item, ch, mq)}</div>
+  </div>` : ''}${item._oth ? `<div style="margin-top:14px">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px"><span class="slabel">Verbatim "Khác (ghi rõ)" <span style="font-weight:normal;text-transform:none;color:#888">— dòng con dưới code Other (không phân biệt hoa/thường, khoảng trắng, dấu câu 2 đầu); verbatim trong group không hiện riêng; verbatim mới nằm cuối</span></span>
+      ${Object.keys(otherCols(mq)).length > 1 ? `<button class="btn btn-sec btn-xs" style="flex-shrink:0" onclick="msOthPoolPick()" title="Gộp verbatim của nhiều code Other thành 1 danh sách, hiện dưới 1 group">⇄ Gộp nhiều code</button>` : ''}
+    </div>
+    <div id="ms_other">${renderOtherSection(item, mq)}</div>
   </div>` : ''}${rankingHtml}`;
+}
+
+function renderOtherSection(item, mq) {
+  if (!item._oth) return '';
+  const chMap = {};
+  if (mq) qChoices(mq).forEach(c => { chMap[String(c.code)] = c; });
+  const COLS_GRP = '1fr 150px 92px 28px';
+  othEnsureState(item, mq);
+  return othModalKeys(item, mq).map(({ key: c, codes, group }) => {
+    const st = item._oth[c];
+    const avail = st.merged.filter(e => e.count > 0);
+    let html = `<div style="border:1px solid #e8eaed;border-radius:6px;padding:6px 8px;margin-bottom:6px">
+      <div style="display:flex;align-items:center;gap:8px">
+        <label style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;flex:1">
+          <input type="checkbox" ${st.on ? 'checked' : ''} onchange="msOthToggle('${c}',this.checked)">
+          ${group !== null
+            ? `Gộp verbatim code ${h(codes.join(', '))} dưới group <b>${h(group || '(no label)')}</b>`
+            : `Hiện verbatim dưới <b>${h(c)}. ${h(chMap[c] ? i18nStr(chMap[c].label) : '')}</b>`}
+          <span style="color:#888">(${avail.length} verbatim)</span>
+          ${st.on && group === null && (item._codeSettings || {})[c]?.hidden ? '<span style="color:#c62828;font-size:11px">⚠ code đang Hidden → verbatim không hiện</span>' : ''}</label>
+        ${st.on ? `<button class="btn btn-sec btn-xs" onclick="msOthAddGroup('${c}')">+ Group</button>` : ''}
+        ${group !== null ? `<button class="btn btn-sec btn-xs" onclick="msOthUnpool('${c}')" title="Xoá group gộp, verbatim hiện riêng theo từng code">Bỏ gộp</button>` : ''}
+      </div>`;
+    if (st.on) {
+      st.groups.forEach((g, gi) => {
+        const type = g.type || 'netted', tcol = _GRP_TYPE_COLOR[type] || '#1a73e8';
+        html += `<div style="display:grid;grid-template-columns:${COLS_GRP};gap:4px;align-items:center;padding:4px 8px;margin:4px 0;background:#f0f4ff;border-left:3px solid ${tcol};border-radius:4px">
+          <input type="text" value="${a(g.label || '')}" placeholder="Group label" style="font-size:11px;width:100%;box-sizing:border-box" oninput="msOthGrp('${c}',${gi},'label',this.value)">
+          <div style="display:flex;gap:2px;align-items:center;overflow:hidden">
+            <input type="text" value="${a((g.codes || []).join(', '))}" placeholder="e.g. 1,3" style="flex:1;font-size:11px;min-width:0;padding:2px 4px" oninput="msOthGrp('${c}',${gi},'codes',this.value)">
+            <button style="flex-shrink:0;padding:2px 5px;border:1px solid #d0d5dd;border-radius:3px;background:#f9fafb;cursor:pointer;font-size:13px;line-height:1" onclick="msOthPick('${c}',${gi})" title="Pick verbatims">🔍</button>
+          </div>
+          <select onchange="msOthGrp('${c}',${gi},'type',this.value)" style="font-size:11px;width:100%;color:${tcol};border-color:${tcol};padding:2px 1px">
+            ${['netted', 'combine'].map(t => `<option value="${t}"${t === type ? ' selected' : ''}>${_GRP_TYPE_LABEL[t]}</option>`).join('')}
+          </select>
+          <div style="text-align:center"><button class="btn btn-dan btn-xs" onclick="msOthGrpRm('${c}',${gi})">✕</button></div>
+        </div>`;
+      });
+      const grouped = new Set(st.groups.flatMap(g => (g.codes || []).map(String)));
+      html += avail.length ? `<div style="max-height:220px;overflow:auto;margin-top:4px">${avail.map(e => `<div style="display:grid;grid-template-columns:40px 1fr;padding:2px 8px;border-bottom:1px solid #f5f5f5;font-size:11px">
+          <span style="font-size:10px;color:#888;font-family:monospace">${e.code}</span>
+          <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap${grouped.has(String(e.code)) ? ';color:#999' : ''}" title="${a(e.text)}">${h(e.text)} <span style="color:#aaa">(${e.count})</span>${e.is_new ? ' <span style="font-size:9px;font-weight:700;color:#fff;background:#F36A17;border-radius:3px;padding:0 4px">NEW</span>' : ''}${grouped.has(String(e.code)) ? ' <span style="font-size:9px;color:#1a73e8">∈ group</span>' : ''}</span>
+        </div>`).join('')}</div>` : '<div style="font-size:11px;color:#bbb;padding:6px 0">Chưa có verbatim</div>';
+    }
+    return html + '</div>';
+  }).join('');
+}
+function msOthPoolPick() {
+  const it = modalSt?.item, mq = modalSt?.mq; if (!it?._oth || !mq) return;
+  const chMap = {};
+  qChoices(mq).forEach(c => { chMap[String(c.code)] = c; });
+  _cgAllChoices = Object.keys(otherCols(mq)).map(c => ({ code: Number(c), label: chMap[c] ? i18nStr(chMap[c].label) : '' }));
+  document.getElementById('cgpTitle').textContent = 'Chọn các code Other để gộp verbatim';
+  document.getElementById('cgpSearch').value = '';
+  _cgRenderList(_cgAllChoices, new Set());
+  document.getElementById('cgPicker').classList.remove('hidden');
+  _cgCb = codes => {
+    const cs = othKeyCodes(codes.join(','));
+    if (cs.length < 2) { alert('Chọn ít nhất 2 code để gộp.'); return; }
+    const key = cs.join(',');
+    if (!othModalKeys(it, mq).some(x => x.key === key))
+      it._items.push({ kind: 'group', label: 'Khác (gộp)', codes: cs.map(Number), type: 'combine' });
+    othEnsureState(it, mq);
+    it._oth[key].on = true;
+    _refreshUnified();
+  };
+}
+function msOthUnpool(key) {
+  const it = modalSt?.item; if (!it?._items) return;
+  it._items = it._items.filter(g => !(g.kind === 'group' && othKeyCodes((g.codes || []).join(',')).join(',') === key));
+  if (it._oth?.[key]) it._oth[key].on = false;
+  _refreshUnified();
+}
+function _refreshOther() {
+  const el = document.getElementById('ms_other');
+  if (el) el.innerHTML = renderOtherSection(modalSt?.item || {}, modalSt?.mq);
+}
+function msOthToggle(c, on) {
+  const it = modalSt?.item, st = it?._oth?.[c]; if (!st) return;
+  st.on = !!on;
+  // Verbatims hang under the code row: turning them on un-hides a hidden single Other code
+  if (on && !c.includes(',') && it._codeSettings?.[c]?.hidden) { msCodeHidden(c, false); _refreshUnified(); return; }
+  _refreshOther();
+}
+function msOthAddGroup(c) {
+  const st = modalSt?.item?._oth?.[c]; if (!st) return;
+  st.groups.push({ label: 'New group', codes: [], type: 'netted' }); _refreshOther();
+}
+function msOthGrp(c, gi, k, v) {
+  const g = modalSt?.item?._oth?.[c]?.groups?.[gi]; if (!g) return;
+  if (k === 'codes') g.codes = v.split(',').map(x => parseInt(x.trim(), 10)).filter(n => !isNaN(n));
+  else g[k] = v;
+  if (k === 'type') _refreshOther();
+}
+function msOthGrpRm(c, gi) {
+  const st = modalSt?.item?._oth?.[c]; if (!st) return;
+  st.groups.splice(gi, 1); _refreshOther();
+}
+function msOthPick(c, gi) {
+  const st = modalSt?.item?._oth?.[c], g = st?.groups?.[gi]; if (!g) return;
+  _cgAllChoices = st.merged.filter(e => e.count > 0).map(e => ({ code: e.code, label: `${e.text} (${e.count})` }));
+  document.getElementById('cgpTitle').textContent = `Select verbatims — ${g.label || 'Group'}`;
+  document.getElementById('cgpSearch').value = '';
+  _cgRenderList(_cgAllChoices, new Set((g.codes || []).map(String)));
+  document.getElementById('cgPicker').classList.remove('hidden');
+  setTimeout(() => document.getElementById('cgpSearch')?.focus(), 40);
+  _cgCb = codes => { g.codes = codes; _refreshOther(); };
 }
 
 function _rankOptExtra_for(item) {
@@ -2130,10 +2402,12 @@ function msInsertGroupAfter(idx) {
 function msItemLabel(idx, v) {
   const it = modalSt?.item?._items?.[idx]; if (!it || it.kind !== 'group') return;
   it.label = v;
+  _refreshOther();
 }
 function msItemCodes(idx, v) {
   const it = modalSt?.item?._items?.[idx]; if (!it || it.kind !== 'group') return;
   it.codes = v.split(',').map(x => { const n = parseInt(x.trim()); return isNaN(n) ? x.trim() : n; }).filter(x => x !== '');
+  _refreshOther();
 }
 function msItemTypeSelect(idx, val) {
   const it = modalSt?.item?._items?.[idx]; if (!it || it.kind !== 'group') return;
@@ -2181,6 +2455,7 @@ function _refreshUnified() {
   const item = modalSt?.item;
   const ch   = modalSt?.mq ? stubQChoices(item, modalSt.mq) : [];
   el.innerHTML = renderUnifiedItems(item, ch, modalSt?.mq);
+  _refreshOther();
 }
 let _msItemDragFrom = null;
 function msItemDragStart(e, idx) {
@@ -2229,10 +2504,17 @@ function mStatToggle(s,on) {
  *  Migrates old choice_codes format → hidden flags
  *  Clears item.choices and item.choice_codes (rebuilt on save). */
 function _initStubChoicesState(item, mq) {
-  const existing    = item.choices || [];
+  let existing      = item.choices || [];
   // FT: freeze the merged verbatim codeframe for this edit session (written to ft_codes on save)
-  if (isFTq(mq)) { delete item._ftMerged; item._ftMerged = ftMergeForItem(item, mq); }
+  if (isFTq(mq)) {
+    delete item._ftMerged; item._ftMerged = ftMergeForItem(item, mq);
+    existing = ftRemapChoices(existing, item._ftMerged)
+      .map(e => Array.isArray(e.codes) ? { ...e, codes: e.codes.map(Number) } : ('code' in e ? { ...e, code: Number(e.code) } : e));
+  }
   else delete item._ftMerged;
+  // SA/MA "Khác (ghi rõ)": per key (1 Other code, or several pooled under a group) → { on, merged codeframe (frozen), verbatim groups }
+  delete item._oth;
+  if (Object.keys(otherCols(mq)).length) item._oth = {};
   const ch          = mq ? stubQChoices(item, mq) : [];
   const allCodes    = ch.map(c => c.code);
   const allCodeStrs = new Set(allCodes.map(String));
@@ -2283,6 +2565,7 @@ function _initStubChoicesState(item, mq) {
   unplaced.forEach((c, j) => rawItems.splice(insertAt + j, 0, { kind: 'code', code: c }));
 
   item._items = rawItems;
+  othEnsureState(item, mq);
   delete item.choices;
   delete item.choice_codes;
   delete item.groups;
@@ -2501,7 +2784,7 @@ function mPickStubQ() {
     item.stats = defaultStats(t);
     // Re-initialize choices state for new question
     delete item.choices; delete item._codeSettings; delete item._items; delete item.choice_codes;
-    if (item.question !== oldQ) { delete item.ft_codes; delete item._ftMerged; }
+    if (item.question !== oldQ) { delete item.ft_codes; delete item._ftMerged; delete item.other_ft; delete item._oth; }
     _initStubChoicesState(item, q);
     modalSt = { ...st, item, mq: q };
     const _qt2 = qType(q), _qtl2 = qTitle(q);
@@ -2550,6 +2833,20 @@ function saveModal() {
       _it.ft_codes = _it._ftMerged.map(e => ({ code: e.code, text: e.text }));
       delete _it._ftMerged;
     } else if (!isFTq(modalSt.mq)) delete _it.ft_codes;
+    if (_it._oth) {
+      const _of = {};
+      const _shown = new Set(othModalKeys(_it, modalSt.mq).map(x => x.key));
+      for (const [c, st] of Object.entries(_it._oth)) {
+        if (!st.on || !_shown.has(c)) continue;
+        const e = { ft_codes: st.merged.map(x => ({ code: x.code, text: x.text })) };
+        const gs = st.groups.filter(g => (g.codes || []).length)
+          .map(g => ({ label: g.label || '', codes: g.codes.map(Number), type: g.type || 'netted' }));
+        if (gs.length) e.choices = gs;
+        _of[c] = e;
+      }
+      if (Object.keys(_of).length) _it.other_ft = _of; else delete _it.other_ft;
+      delete _it._oth;
+    } else if (!Object.keys(otherCols(modalSt.mq)).length) delete _it.other_ft;
     const _choices = [];
     (_it._items || []).forEach(it => {
       if (it.kind === 'code') {
@@ -4353,7 +4650,7 @@ function buildRows(stats, choices, colData, cellContent, showSig, sigLevels, isM
     });
     let sigs = null;
     if (showSig) sigs = computeSig(cells.map(c=>({count:c.count,base:c.base})), sigLevels);
-    rows.push({ label: `${ch.code}. ${i18nStr(ch.label)||String(ch.code)}`, type:'choice', cells, sigs });
+    rows.push({ label: `${ch.code}. ${i18nStr(ch.label)||String(ch.code)}`, type:'choice', cells, sigs, _code: code });
   });
   if (stats.includes('t2b')) rows.push({ label:'T2B', type:'summary', cells: colData.map(cd=>{
     const v = cellContent==='count'?cd.t2b:(cd.base>0?cd.t2b/cd.base*100:0);
@@ -4429,7 +4726,7 @@ function buildGroupRows(stats, choices, colData, stubGroups, cellContent, pctDec
         const val = cellContent==='count' ? cnt : pct;
         return { display: cellContent==='count' ? String(cnt) : fmtPct(pct,pctDec), raw:val, count:cnt, base:cd.base };
       });
-      rows.push({ label:`${ch.code}. ${i18nStr(ch.label)||String(ch.code)}`, type:'choice', cells });
+      rows.push({ label:`${ch.code}. ${i18nStr(ch.label)||String(ch.code)}`, type:'choice', cells, _code: code });
     } else {
       // group item — validate codes against allCh (includes hidden)
       const grp = it;
@@ -4446,7 +4743,7 @@ function buildGroupRows(stats, choices, colData, stubGroups, cellContent, pctDec
         const val  = cellContent==='count' ? cnt : pct;
         return { display: cellContent==='count' ? String(cnt) : fmtPct(pct,pctDec), raw:val, count:cnt, base };
       });
-      rows.push({ label: grp.label, type:'group', cells: groupCells });
+      rows.push({ label: grp.label, type:'group', cells: groupCells, _codes: grpCodes });
       if (grpType === 'netted') {
         for (const code of grpCodes) {
           const ch = allChMap[code];
@@ -4458,7 +4755,7 @@ function buildGroupRows(stats, choices, colData, stubGroups, cellContent, pctDec
             const val  = cellContent==='count' ? cnt : pct;
             return { display: cellContent==='count' ? String(cnt) : fmtPct(pct,pctDec), raw:val, count:cnt, base };
           });
-          rows.push({ label:`${ch.code}. ${i18nStr(ch.label)||String(ch.code)}`, type:'netted', cells });
+          rows.push({ label:`${ch.code}. ${i18nStr(ch.label)||String(ch.code)}`, type:'netted', cells, _code: code });
         }
       }
     }
@@ -4565,9 +4862,10 @@ function computeBlock(stubItem, bannerCols, cellContent, showSig, sigLevels, pct
     const colData = isMAbinary(mq)
       ? bannerCols.map(bc => computeChoiceStatsBinary(bc.rows, mq.rawdata_columns, mq.label, filtCh.map(c=>c.code)))
       : bannerCols.map(bc => computeChoiceStats(bc.rows, col, filtCh.map(c=>c.code), factorMap));
-    const rows = stubGroups.length
+    let rows = stubGroups.length
       ? buildGroupRows(stats, filtCh, colData, stubGroups, cellContent, pctDec, bannerCols, mq, orderedItems)
       : buildRows(stats, filtCh, colData, cellContent, showSig, sigLevels, t==='MA', pctDec);
+    if (!stubItem.row_group) rows = insertOtherRows(rows, stubItem, mq, bannerCols, colData, cellContent, pctDec);
     return { type:'flat', qCode: mq.label, qLabel: stubItem.label||qLabel, answerType:t, rows };
   }
   // Sub-question reference (e.g. "Q17_r1")
