@@ -983,6 +983,101 @@ function i18nStr(v) {
   }
   return String(v);
 }
+// ── FT (free-text) verbatim coding ───────────────────
+// MUST stay identical to surveyflow/steps/table/ft_codes.py so preview == export.
+// Key = NFC + collapse whitespace + strip edge punctuation/symbols + lowercase → "Ngon" / "ngon " / "NGON" = 1 verbatim.
+// Saved stub.ft_codes [{code,text}] keep their codes; new verbatims get max+1…
+// ordered by frequency desc, then key. Display text = most frequent variant.
+function isFTq(mq) { return !!mq && qType(mq) === 'FT'; }
+function ftNormText(v) {
+  if (v === null || v === undefined) return '';
+  const s = String(v).normalize('NFC').replace(/\s+/g, ' ').trim();
+  if (s.toLowerCase() === 'nan') return '';
+  // strip edge punctuation/symbols (Unicode P*, S*): "Oreo |" = "Oreo"; all-punctuation → keep as is
+  return s.replace(/^[\s\p{P}\p{S}]+|[\s\p{P}\p{S}]+$/gu, '') || s;
+}
+function ftNormKey(v) { return ftNormText(v).toLowerCase(); }
+function ftMergeCodes(saved, values) {
+  const counts = new Map(), variants = new Map();
+  for (const v of values) {
+    const t = ftNormText(v); if (!t) continue;
+    const k = t.toLowerCase();
+    counts.set(k, (counts.get(k) || 0) + 1);
+    if (!variants.has(k)) variants.set(k, new Map());
+    const vm = variants.get(k); vm.set(t, (vm.get(t) || 0) + 1);
+  }
+  const out = [], usedKeys = new Set(), usedCodes = new Set();
+  for (const e of (saved || [])) {
+    const code = parseInt(e?.code, 10); if (isNaN(code)) continue;
+    const text = ftNormText(e.text), key = text.toLowerCase();
+    if (!key || usedKeys.has(key) || usedCodes.has(code)) continue;
+    usedKeys.add(key); usedCodes.add(code);
+    out.push({ code, text, key, count: counts.get(key) || 0, is_new: false });
+  }
+  let maxCode = usedCodes.size ? Math.max(...usedCodes) : 0;
+  const newKeys = [...counts.keys()].filter(k => !usedKeys.has(k))
+    .sort((a, b) => (counts.get(b) - counts.get(a)) || (a < b ? -1 : a > b ? 1 : 0));
+  for (const k of newKeys) {
+    let best = null, bestN = -1;
+    for (const [t, n] of variants.get(k)) if (n > bestN) { best = t; bestN = n; }
+    out.push({ code: ++maxCode, text: best, key: k, count: counts.get(k), is_new: true });
+  }
+  return out;
+}
+function ftMergeForItem(item, mq) {
+  if (item && item._ftMerged) return item._ftMerged;
+  const col = qRawCol(mq);
+  return ftMergeCodes(item?.ft_codes, filteredRows().map(r => r[col]));
+}
+/** Choices list for a stub item: FT → virtual choices from verbatims, else metadata choices. */
+function stubQChoices(item, mq) {
+  if (!mq) return [];
+  if (!isFTq(mq)) return qChoices(mq);
+  return ftMergeForItem(item, mq).map(e => ({ code: e.code, label: e.text, count: e.count, isNew: e.is_new }));
+}
+/** Row order for an FT block — mirror of ft_codes.ft_render_plan. */
+function ftRenderPlan(choicesCfg, merged) {
+  const cfg = choicesCfg || [];
+  const avail = merged.filter(e => e.count > 0).map(e => String(e.code));
+  const availSet = new Set(avail);
+  const hidden = new Set(cfg.filter(e => 'code' in e && e.hidden).map(e => String(e.code)));
+  const grouped = new Set();
+  cfg.forEach(e => { if (Array.isArray(e.codes) && !e.hidden) e.codes.forEach(c => grouped.add(String(c))); });
+  const plan = [], emitted = new Set();
+  for (const e of cfg) {
+    if (e.hidden) continue;
+    if (Array.isArray(e.codes)) {
+      const gc = e.codes.map(String).filter(c => availSet.has(c));
+      if (gc.length) plan.push({ kind: 'group', label: e.label || '', codes: gc, type: e.type || 'netted' });
+    } else if ('code' in e) {
+      const c = String(e.code);
+      if (availSet.has(c) && !grouped.has(c) && !emitted.has(c)) { plan.push({ kind: 'code', code: c }); emitted.add(c); }
+    }
+  }
+  for (const c of avail)
+    if (!emitted.has(c) && !grouped.has(c) && !hidden.has(c)) { plan.push({ kind: 'code', code: c }); emitted.add(c); }
+  return plan;
+}
+/** Modal edit state (_items + _codeSettings) → saved choices[] format. */
+function _stubChoicesFromItems(it) {
+  const out = [];
+  (it._items || []).forEach(x => {
+    if (x.kind === 'code') {
+      const s = (it._codeSettings || {})[String(x.code)] || {};
+      const e = { code: x.code };
+      if (s.factor != null) e.factor = s.factor;
+      if (s.hidden) e.hidden = true;
+      out.push(e);
+    } else if (x.kind === 'group') {
+      const e = { label: x.label || '', codes: x.codes || [] };
+      if (x.type) e.type = x.type;
+      if (x.factor != null) e.factor = x.factor;
+      out.push(e);
+    }
+  });
+  return out;
+}
+
 function findMetaQ(label) { return metadata.find(q => q.label === label) || null; }
 function typeBadgeClass(t) {
   if (t==='SA') return 'tb-sa';
@@ -1648,7 +1743,7 @@ function renderStubModalBody(item, mq) {
   }
   const t     = mq ? qType(mq) : '';
   const title = mq ? qTitle(mq) : '';
-  const ch    = mq ? qChoices(mq) : [];
+  const ch    = mq ? stubQChoices(item, mq) : [];
   const rows  = mq ? qRows(mq) : [];
   const stats = item.stats||[];
   const recommended = defaultStats(t);
@@ -1699,7 +1794,7 @@ function renderStubModalBody(item, mq) {
   </div>` : ''}
   ${ch.length ? `<div style="margin-top:14px">
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
-      <span class="slabel">Choices & Groups</span>
+      <span class="slabel">${t==='FT' ? `Verbatims & Groups <span style="font-weight:normal;text-transform:none;color:#888">— ${ch.length} verbatim (gộp hoa/thường); verbatim trong group không hiện riêng; verbatim mới nằm cuối</span>` : 'Choices & Groups'}</span>
       <button class="btn btn-sec btn-xs" onclick="msAddGroup()">+ Group</button>
     </div>
     <div id="ms_unified">${renderUnifiedItems(item, ch, mq)}</div>
@@ -1934,7 +2029,10 @@ function renderUnifiedItems(item, ch, mq) {
   ch.forEach(c => { chMap[String(c.code)] = c; });
   const items = item._items || [];
   if (!items.length) return '<div style="font-size:11px;color:#bbb;padding:6px 0">No choices</div>';
-  const isMA = mq ? (qType(mq) === 'MA' || qType(mq) === 'Matrix_MA') : false;
+  const isFT = isFTq(mq);
+  const isMA = mq ? (qType(mq) === 'MA' || qType(mq) === 'Matrix_MA' || isFT) : false;  // FT: no Factor column
+  const ftGrouped = new Set();
+  if (isFT) items.forEach(x => { if (x.kind === 'group') (x.codes||[]).forEach(c => ftGrouped.add(String(c))); });
   const COLS     = isMA ? '40px 1fr 92px 28px'         : '40px 1fr 110px 92px 28px';
   const COLS_GRP = '40px 1fr 110px 92px 28px';
   const hdrFactor = isMA ? '' : `<span style="text-align:center">Factor</span>`;
@@ -1955,7 +2053,7 @@ function renderUnifiedItems(item, ch, mq) {
       html += `<div id="msi_${idx}" style="display:grid;grid-template-columns:${COLS};align-items:center;padding:3px 8px;border-bottom:1px solid #f5f5f5;${hid?'opacity:.35':''}"
         ondragover="msItemDragOver(event,${idx})" ondrop="msItemDrop(event,${idx})">
         <span style="font-size:10px;color:#888;font-family:monospace">${cs}</span>
-        <span style="font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${h(qc?qc.label:cs)}</span>
+        <span style="font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap${isFT&&ftGrouped.has(cs)?';color:#999':''}" title="${a(qc?qc.label:cs)}">${h(qc?qc.label:cs)}${isFT&&qc ? ` <span style="color:#aaa">(${qc.count||0})</span>` : ''}${isFT&&qc?.isNew ? ' <span style="font-size:9px;font-weight:700;color:#fff;background:#F36A17;border-radius:3px;padding:0 4px">NEW</span>' : ''}${isFT&&ftGrouped.has(cs) ? ' <span style="font-size:9px;color:#1a73e8">∈ group</span>' : ''}</span>
         ${factorCell}
         <div style="text-align:center"><input type="checkbox" ${hid?'checked':''} onchange="msCodeHidden('${cs}',this.checked)"></div>
         <div style="text-align:center"><button style="padding:1px 5px;font-size:13px;line-height:1;border:1px solid #d0d5dd;border-radius:3px;color:#888;background:#f9fafb;cursor:pointer" onclick="msInsertGroupAfter(${idx})" title="Insert group after this choice">+</button></div>
@@ -1963,7 +2061,7 @@ function renderUnifiedItems(item, ch, mq) {
     } else if (it.kind === 'group') {
       const type = it.type || 'netted';
       const tcol = _GRP_TYPE_COLOR[type] || '#1a73e8';
-      const typeOpts = _GRP_TYPE_CYCLE.map(t =>
+      const typeOpts = _GRP_TYPE_CYCLE.filter(t => !isFT || t === 'netted' || t === 'combine').map(t =>
         `<option value="${t}"${t===type?' selected':''}>${_GRP_TYPE_LABEL[t]}</option>`
       ).join('');
       html += `<div id="msi_${idx}" style="display:grid;grid-template-columns:${COLS_GRP};align-items:center;padding:4px 8px;margin:2px 0;background:#f0f4ff;border-left:3px solid ${tcol};border-radius:4px"
@@ -2045,7 +2143,7 @@ function msItemTypeSelect(idx, val) {
 function msPickGroupCodes(idx) {
   const it = modalSt?.item?._items?.[idx]; if (!it || it.kind !== 'group') return;
   const mq = modalSt?.mq; if (!mq) { alert('No question selected.'); return; }
-  _cgAllChoices = qChoices(mq);
+  _cgAllChoices = stubQChoices(modalSt.item, mq);
   const selected = new Set((it.codes||[]).map(String));
   document.getElementById('cgpTitle').textContent = `Select codes — ${h(it.label || 'Group')}`;
   document.getElementById('cgpSearch').value = '';
@@ -2081,7 +2179,7 @@ function msItemRm(idx) {
 function _refreshUnified() {
   const el = document.getElementById('ms_unified'); if (!el) return;
   const item = modalSt?.item;
-  const ch   = modalSt?.mq ? qChoices(modalSt.mq) : [];
+  const ch   = modalSt?.mq ? stubQChoices(item, modalSt.mq) : [];
   el.innerHTML = renderUnifiedItems(item, ch, modalSt?.mq);
 }
 let _msItemDragFrom = null;
@@ -2132,7 +2230,10 @@ function mStatToggle(s,on) {
  *  Clears item.choices and item.choice_codes (rebuilt on save). */
 function _initStubChoicesState(item, mq) {
   const existing    = item.choices || [];
-  const ch          = mq ? qChoices(mq) : [];
+  // FT: freeze the merged verbatim codeframe for this edit session (written to ft_codes on save)
+  if (isFTq(mq)) { delete item._ftMerged; item._ftMerged = ftMergeForItem(item, mq); }
+  else delete item._ftMerged;
+  const ch          = mq ? stubQChoices(item, mq) : [];
   const allCodes    = ch.map(c => c.code);
   const allCodeStrs = new Set(allCodes.map(String));
 
@@ -2175,10 +2276,10 @@ function _initStubChoicesState(item, mq) {
     });
   }
 
-  // Insert unplaced codes before first group (or at end)
+  // Insert unplaced codes before first group (or at end). FT: always at the end (new verbatims last).
   const unplaced = allCodes.filter(c => !placedStrs.has(String(c)));
   const firstGrp = rawItems.findIndex(x => x.kind === 'group');
-  const insertAt = firstGrp === -1 ? rawItems.length : firstGrp;
+  const insertAt = (firstGrp === -1 || isFTq(mq)) ? rawItems.length : firstGrp;
   unplaced.forEach((c, j) => rawItems.splice(insertAt + j, 0, { kind: 'code', code: c }));
 
   item._items = rawItems;
@@ -2310,7 +2411,7 @@ function _msHiddenBatch(val) {
   });
   const mq = modalSt?.mq;
   const el = document.getElementById('ms_unified');
-  if (el) el.innerHTML = renderUnifiedItems(item, mq ? qChoices(mq) : [], mq);
+  if (el) el.innerHTML = renderUnifiedItems(item, mq ? stubQChoices(item, mq) : [], mq);
 }
 
 function mChoiceToggle(codeStr, on) {
@@ -2400,6 +2501,7 @@ function mPickStubQ() {
     item.stats = defaultStats(t);
     // Re-initialize choices state for new question
     delete item.choices; delete item._codeSettings; delete item._items; delete item.choice_codes;
+    if (item.question !== oldQ) { delete item.ft_codes; delete item._ftMerged; }
     _initStubChoicesState(item, q);
     modalSt = { ...st, item, mq: q };
     const _qt2 = qType(q), _qtl2 = qTitle(q);
@@ -2443,6 +2545,11 @@ function saveModal() {
     if (topNEl) modalSt.item.ranking_top_n = topNEl.value ? parseInt(topNEl.value) : 0;
     // Rebuild choices[] from _items (ordered) + _codeSettings
     const _it = modalSt.item;
+    if (_it._ftMerged) {
+      // FT: persist the codeframe so codes (and groups referencing them) stay stable after data refresh
+      _it.ft_codes = _it._ftMerged.map(e => ({ code: e.code, text: e.text }));
+      delete _it._ftMerged;
+    } else if (!isFTq(modalSt.mq)) delete _it.ft_codes;
     const _choices = [];
     (_it._items || []).forEach(it => {
       if (it.kind === 'code') {
@@ -4411,7 +4518,8 @@ function computeBlock(stubItem, bannerCols, cellContent, showSig, sigLevels, pct
       return { type:'flat', qCode: mq.label, qLabel: stubItem.label||qLabel, answerType: t,
         rows: buildNumericRows(stats, colData) };
     }
-    if (t === 'FT' || t === 'system') {
+    if (t === 'FT') return computeFTBlock(stubItem, mq, bannerCols, cellContent, showSig, sigLevels, pctDec);
+    if (t === 'system') {
       const ftRows = [];
       const bases = bannerCols.map(bc => bc.rows.length);
       if (stats.includes('base')) {
@@ -4474,6 +4582,48 @@ function computeBlock(stubItem, bannerCols, cellContent, showSig, sigLevels, pct
       rows: buildRows(stats, ch, colData, cellContent, showSig, sigLevels, false, pctDec) };
   }
   return null;
+}
+
+// ── FT block: verbatims coded via ftMergeCodes, net/combine via choices[] (mirror of surveyflow) ──
+function computeFTBlock(stubItem, mq, bannerCols, cellContent, showSig, sigLevels, pctDec=0) {
+  const stats  = stubItem.stats || ['base','percent'];
+  const col    = qRawCol(mq);
+  const merged = ftMergeForItem(stubItem, mq);
+  const kmap   = new Map(merged.map(e => [e.key, String(e.code)]));
+  const label  = new Map(merged.map(e => [String(e.code), e.text]));
+  const per = bannerCols.map(bc => {
+    const cnt = new Map(); let base = 0;
+    for (const r of bc.rows) {
+      const c = kmap.get(ftNormKey(r[col]));
+      if (c === undefined) continue;
+      base++; cnt.set(c, (cnt.get(c) || 0) + 1);
+    }
+    return { base, cnt };
+  });
+  const mkRow = (codes, lbl, type) => {
+    const cells = per.map(p => {
+      const n = codes.reduce((s, c) => s + (p.cnt.get(c) || 0), 0);
+      const pct = p.base > 0 ? n / p.base * 100 : 0;
+      return { display: cellContent==='count' ? String(n) : fmtPct(pct, pctDec),
+               raw: cellContent==='count' ? n : pct, count: n, base: p.base };
+    });
+    const sigs = showSig ? computeSig(cells.map(c => ({ count:c.count, base:c.base })), sigLevels) : null;
+    return { label: lbl, type, cells, sigs };
+  };
+  const cfgChoices = stubItem._items ? _stubChoicesFromItems(stubItem) : (stubItem.choices || []);
+  const rows = [];
+  for (const s of stats) {
+    if (s === 'base') {
+      rows.push({ label:'Base', type:'base', cells: per.map(p => ({ display:String(p.base), raw:p.base })) });
+    } else if (s === 'percent') {
+      for (const it of ftRenderPlan(cfgChoices, merged)) {
+        if (it.kind === 'code') { rows.push(mkRow([it.code], label.get(it.code), 'choice')); continue; }
+        rows.push(mkRow(it.codes, it.label, 'group'));
+        if (it.type === 'netted') it.codes.forEach(c => rows.push(mkRow([c], label.get(c), 'netted')));
+      }
+    }
+  }
+  return { type:'flat', qCode: mq.label, qLabel: stubItem.label || qTitle(mq) || mq.label, answerType: 'FT', rows };
 }
 
 function computeCustomBlock(stubItem, bannerCols, cellContent, showSig, sigLevels, pctDec=0) {
